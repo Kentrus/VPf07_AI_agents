@@ -7,3 +7,5 @@ PyMuPDF
 python-docx
 easyocr
 Pillow
+duckduckgo-search
+simpleeval

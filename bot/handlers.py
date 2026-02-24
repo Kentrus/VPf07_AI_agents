@@ -14,7 +14,7 @@ from log_helper import get_log
 from storage import db
 from storage.files import save_file
 from storage.models import Note
-from core.llm_client import generate_summary_and_tags, generate_weekly_summary, generate_dialogue_reply
+from core.llm_client import generate_summary_and_tags, generate_weekly_summary, generate_dialogue_reply_with_tools
 from core.embeddings import get_embedding
 from core import memory
 from core import dialogue as dialogue_store
@@ -265,8 +265,8 @@ async def handle_text_note(msg: Message):
         ]
         # 2) Сохранить сообщение пользователя как заметку (как раньше)
         await save_text_note(user_id, text, "text")
-        # 3) Ответ с учётом истории и заметок
-        reply = generate_dialogue_reply(history, relevant_notes, text)
+        # 3) Ответ с учётом истории, заметок и инструментов (поиск, погода, крипто, калькулятор)
+        reply = generate_dialogue_reply_with_tools(history, relevant_notes, text)
         dialogue_store.append(user_id, "user", text)
         dialogue_store.append(user_id, "assistant", reply)
         await msg.answer(reply)

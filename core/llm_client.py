@@ -1,12 +1,30 @@
-"""OpenAI: summary, теги, сводка за период, ответ в диалоге."""
+"""OpenAI: summary, теги, сводка за период, ответ в диалоге (с инструментами)."""
+import json
 from typing import List, Tuple
 
 from openai import OpenAI
-from config import OPENAI_API_KEY
+from config import OPENAI_API_KEY, LLM_MODEL
 from log_helper import get_log
+from core.tools import AGENT_TOOLS, run_tool
 
 log = get_log()
+MAX_TOOL_ROUNDS = 5
 _openai_client: OpenAI | None = None
+
+# Фразы, при которых принудительно вызываем поиск — иначе модель отвечает из себя
+SEARCH_KEYWORDS = (
+    "найди", "найти", "поищи", "поиск", "новости", "новост", "что в мире",
+    "актуальн", "за сегодня", "за неделю", "сводка новост", "политик",
+    "экономик", "спорт новост", "в интернете", "в сети", "по запросу",
+)
+
+
+def _is_search_request(text: str) -> bool:
+    """Запрос явно про поиск/новости — тогда принудительно вызываем search_web."""
+    if not (text and text.strip()):
+        return False
+    t = text.strip().lower()
+    return any(k in t for k in SEARCH_KEYWORDS)
 
 
 def _client():
@@ -24,7 +42,7 @@ def generate_summary_and_tags(text: str) -> Tuple[str, str]:
     log.info("Запрос к LLM: генерация summary и тегов")
     try:
         r = _client().chat.completions.create(
-            model="gpt-4o-mini",
+            model=LLM_MODEL,
             messages=[
                 {"role": "system", "content": """Ты помощник для архива заметок. Ответь СТРОГО в формате:
 SUMMARY: одна-две короткие предложения, суть заметки.
@@ -60,7 +78,7 @@ def generate_weekly_summary(summaries_and_tags: List[Tuple[str, str]]) -> str:
     text = "\n".join(lines)
     try:
         r = _client().chat.completions.create(
-            model="gpt-4o-mini",
+            model=LLM_MODEL,
             messages=[
                 {"role": "system", "content": """Дай краткий обзор по списку заметок за период: основные темы, доминирующие теги, возможные идеи или следующие шаги. Пиши по-русски, лаконично."""},
                 {"role": "user", "content": text},
@@ -97,7 +115,7 @@ def generate_dialogue_reply(
     log.info("Запрос к LLM: ответ в диалоге (история=%s, заметок=%s)", len(history), len(relevant_notes))
     try:
         r = _client().chat.completions.create(
-            model="gpt-4o-mini",
+            model=LLM_MODEL,
             messages=messages,
             max_tokens=500,
         )
@@ -105,3 +123,71 @@ def generate_dialogue_reply(
     except Exception as e:
         log.info("Ошибка LLM в диалоге: %s", e)
         return "Ошибка при формировании ответа. Попробуй ещё раз."
+
+
+def generate_dialogue_reply_with_tools(
+    history: List[dict],
+    relevant_notes: List[str],
+    user_message: str,
+) -> str:
+    """Ответ в диалоге с выбором инструментов: поиск, калькулятор, погода, крипто."""
+    notes_block = ""
+    if relevant_notes:
+        notes_block = "Релевантные заметки из архива пользователя:\n" + "\n".join(relevant_notes) + "\n\n"
+    system_content = (
+        "Ты MindVault — помощник по архиву мыслей и идей. У тебя есть: 1) последние сообщения диалога, "
+        "2) релевантные заметки из архива (если есть), 3) инструменты: поиск в интернете (search_web), "
+        "калькулятор (calculate), погода в городе (get_weather), курс криптовалюты (get_crypto). "
+        "Если нужны актуальные данные (погода, курс, факты из интернета) или вычисления — вызывай нужный инструмент. "
+        "Опирайся на заметки для личных тем. Отвечай кратко, по-русски."
+    )
+    if notes_block:
+        system_content += "\n\n" + notes_block
+    messages = [{"role": "system", "content": system_content}]
+    for m in history:
+        messages.append({"role": m["role"], "content": m["content"]})
+    messages.append({"role": "user", "content": (user_message or "").strip()})
+
+    initial_len = len(messages)
+    for _ in range(MAX_TOOL_ROUNDS):
+        try:
+            # При явном поисковом запросе принудительно вызываем search_web — иначе модель не дергает инструмент
+            tool_choice = "auto"
+            if len(messages) == initial_len and _is_search_request(user_message):
+                tool_choice = {"type": "function", "function": {"name": "search_web"}}
+            r = _client().chat.completions.create(
+                model=LLM_MODEL,
+                messages=messages,
+                tools=AGENT_TOOLS,
+                tool_choice=tool_choice,
+                max_tokens=500,
+            )
+        except Exception as e:
+            log.info("Ошибка LLM с инструментами: %s", e)
+            return "Ошибка при формировании ответа. Попробуй ещё раз."
+        msg = r.choices[0].message
+        if not getattr(msg, "tool_calls", None):
+            text = (msg.content or "").strip()
+            return text or "Не удалось сформировать ответ."
+        messages.append({
+            "role": "assistant",
+            "content": msg.content or "",
+            "tool_calls": [
+                {"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+                for tc in msg.tool_calls
+            ],
+        })
+        for tc in msg.tool_calls:
+            name = tc.function.name
+            try:
+                args = json.loads(tc.function.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            result = run_tool(name, args)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": result,
+            })
+    log.info("Превышено число вызовов инструментов")
+    return "Слишком много шагов. Попробуй упростить запрос."

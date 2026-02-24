@@ -1,6 +1,6 @@
 """Эмбеддинги через OpenAI."""
 from openai import OpenAI
-from config import OPENAI_API_KEY
+from config import OPENAI_API_KEY, EMBEDDING_MODEL
 from log_helper import get_log
 
 log = get_log()
@@ -20,5 +20,5 @@ def get_embedding(text: str) -> list[float]:
         text = "(пусто)"
     text = text.strip()[:8000]
     log.info("Получение эмбеддинга для текста (%s символов)", len(text))
-    r = _client().embeddings.create(model="text-embedding-3-small", input=text)
+    r = _client().embeddings.create(model=EMBEDDING_MODEL, input=text)
     return r.data[0].embedding
